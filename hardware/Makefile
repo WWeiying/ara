@@ -50,6 +50,11 @@ dpi   := $(patsubst tb/dpi/%.cc,$(buildpath)/$(dpi_library)/%.o,$(wildcard tb/dp
 sram_techlib_path := /home/wangwy/ara/backend/library/mem
 spsram127_techlib_path := /home/wangwy/technical_library/tsmc28nm/Memory/tsn28hpcpd127spsram_20120200_180a/AN61001_20180416/tsn28hpcpd127spsram_20120200_180a/TSMCHOME/sram/Compiler/tsn28hpcpd127spsram_20120200_180a/tsn28hpcpd127spsram_20120200_180a
 spsram_techlib_path := /home/wangwy/technical_library/tsmc28nm/Memory/tsn28hpcpuhdspsram_20120200_170a/AN61001_20180125/tsn28hpcpuhdspsram_20120200_170a/TSMCHOME/sram/Compiler/tsn28hpcpuhdspsram_20120200_170a/tsn28hpcpuhdspsram_20120200_170a
+stdcell_base_vlog := /home/wangwy/technical_library/tsmc28nm/logic/tcbn28hpcplusbwp12t40p140_180a/AN61001_20180514/tcbn28hpcplusbwp12t40p140_170a_vlg/TSMCHOME/digital/Front_End/verilog/tcbn28hpcplusbwp12t40p140_170a/tcbn28hpcplusbwp12t40p140.v
+stdcell_hvt_vlog := /home/wangwy/technical_library/tsmc28nm/logic/tcbn28hpcplusbwp12t40p140hvt_180a/AN61001_20180514/tcbn28hpcplusbwp12t40p140hvt_170a_vlg/TSMCHOME/digital/Front_End/verilog/tcbn28hpcplusbwp12t40p140hvt_170a/tcbn28hpcplusbwp12t40p140hvt.v
+stdcell_lvt_vlog := /home/wangwy/technical_library/tsmc28nm/logic/tcbn28hpcplusbwp12t40p140lvt_180a/AN61001_20180514/tcbn28hpcplusbwp12t40p140lvt_170a_vlg/TSMCHOME/digital/Front_End/verilog/tcbn28hpcplusbwp12t40p140lvt_170a/tcbn28hpcplusbwp12t40p140lvt.v
+stdcell_vlog_libs := -v $(stdcell_base_vlog) -v $(stdcell_hvt_vlog) -v $(stdcell_lvt_vlog)
+hdv_gate_netlist ?= $(ARA_DIR)/backend/syn/ara_soc/v1-dc/outputs/power_gate_snapshot/ara_soc_dc.v
 
 mc ?= 0
 hdv_ablation ?= full
@@ -340,7 +345,7 @@ SIM_FILELIST := -f $(vcs_library)/bender_script_$(config) $(buildpath)/$(dpi_lib
 SIM_TIME := #+vcs+finish+10000ns
 APP := +PRELOAD=$(preload) +TESTCASE=$(app)
 
-.PHONY: bender compile sim verify clean verdi lint trace dc dpi sram saif sim_all saif_all saif_ara
+.PHONY: bender compile sim verify clean verdi lint trace dc dpi sram saif saif_compile_hdv sim_all saif_all saif_ara
 
 # Bender
 bender: $(BENDER)
@@ -443,6 +448,33 @@ sram:
 
 start_time?=
 stop_time?=
+
+saif_compile_hdv:
+	@mkdir -p ./vcd ./build/saif_hdv
+	@echo "1.Generating HDV gate-level SAIF file list"
+	@$(BENDER) script verilator $(bender_targs_vcs) $(bender_defs_veril) --define SAIF > ./build/saif_hdv/ara_tb.f
+	@cd ./build/saif_hdv && grep "incdir" ara_tb.f > incdir.temp
+	@cd ./build/saif_hdv && grep "_pkg.sv" ara_tb.f > packages.temp
+	@cd ./build/saif_hdv && echo "+define+SYNTHESIS" > defines.temp
+	@cd ./build/saif_hdv && echo "+define+HPDCACHE_ASSERT_OFF" >> defines.temp
+	@cd ./build/saif_hdv && echo "+define+HDV_GATE_SAIF" >> defines.temp
+	@cd ./build/saif_hdv && grep "+define" ara_tb.f >> defines.temp
+	@cd ./build/saif_hdv && grep "ara_tb.sv" ara_tb.f > rtl.temp
+	@cd ./build/saif_hdv && grep "ara_testharness.sv" ara_tb.f >> rtl.temp
+	@cd ./build/saif_hdv && echo "$(ARA_DIR)/hardware/src/hdv/hdv_mock_host_core.sv" >> rtl.temp
+	@cd ./build/saif_hdv && echo "$(ARA_DIR)/hardware/tb/hdv_gate_context_init.sv" >> rtl.temp
+	@cd ./build/saif_hdv && echo "$(hdv_gate_netlist)" >> rtl.temp
+	@cd ./build/saif_hdv && grep "mock_uart.sv" ara_tb.f >> rtl.temp
+	@cd ./build/saif_hdv && cat incdir.temp > ara_tb_saif.f
+	@cd ./build/saif_hdv && cat packages.temp >> ara_tb_saif.f
+	@cd ./build/saif_hdv && cat defines.temp >> ara_tb_saif.f
+	@cd ./build/saif_hdv && cat rtl.temp >> ara_tb_saif.f
+	@$(call generate_sram_filelist, $(spsram127_techlib_path), ./build/saif_hdv/ara_tb_saif.f)
+	@$(call generate_sram_filelist, $(spsram_techlib_path),    ./build/saif_hdv/ara_tb_saif.f)
+	@echo "2.Compiling HDV gate-level simulator"
+	@rm -rf ./sim_saif_hdv
+	@mkdir -p ./sim_saif_hdv/incremental_db
+	@cd ./sim_saif_hdv && vcs $(SIMULATOR_OPT) -top ara_tb $(TIMESCALE) $(SIM_TIME) $(SIMULATOR_DEF) -f ../build/saif_hdv/ara_tb_saif.f $(SIM_DUMP) $(SIMULATOR_LOG) $(SIMULATOR_POWER_OPT) $(stdcell_vlog_libs) $(buildpath)/$(dpi_library)/elfloader.o
 
 saif:
 	@mkdir -p ./vcd ./saif ./build/saif

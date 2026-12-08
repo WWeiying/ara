@@ -13,7 +13,7 @@
 7. 哪些指令可以放在同一 EP，哪些必须切开？
 8. 为什么当前 RTL 已移除 same-EP hazard suppression？
 
-本文以当前 RTL 和当前 `apps/*_hdv` kernel 为准。依赖与 `pbits` 主题若与旧文档冲突，以本文的分析为准。
+本文以当前 RTL 和当前论文使用的 `apps/*_hdv_1` kernel 为准。依赖与 `pbits` 主题若与旧文档冲突，以本文的分析为准。
 
 ### 0.1 最重要的结论
 
@@ -1254,7 +1254,7 @@ B * 2^prefetch_mode = S
 
 ### 8.1 AXPY：同一 kernel 中同时存在多类依赖
 
-当前 `apps/vsaxpy_hdv/main.c` 的核心结构：
+当前 `apps/vsaxpy_hdv_1/main.c` 的核心结构：
 
 ```asm
 HDV_HINT 0x02, 0, 1, 1, 0
@@ -1437,11 +1437,17 @@ vle32.v v8, (a1)
 3. 对所有请求统一生成 RAW、WAR、WAW hazard vectors。
 4. 保留 `ep_id` 在 VDU 内部的响应归属、`vset` 写回匹配和 EP acknowledge 用途。
 
-`HDV_ABLATION_NO_SAME_EP_BYPASS`、`haz`、`pf_haz` 模式以及 `seq_ep_bypass`、`same_ep_hazard_candidate`、`hazard_pruned_by_ep` 指标均已删除。
+`HDV_ABLATION_NO_SAME_EP_BYPASS` 以及 `seq_ep_bypass`、`same_ep_hazard_candidate`、`hazard_pruned_by_ep` 指标均已删除。当前 `haz` 和 `pf_haz` 模式仍然存在，但它们控制的是下面所述的 source-lifetime-aware WAR release，不再代表 same-EP bypass。
 
-### 9.4 当前性能解释
+### 9.4 当前替代机制：Source-Lifetime-Aware WAR Release
 
-删除后，`seq_raw_cycles`、`seq_war_cycles`、`seq_waw_cycles` 和各类 sequencer stall 反映常规 Ara 动态相关处理。它们可用于定位后端压力，但不能简单相加为互斥的总 stall breakdown。
+当前 sequencer 不根据 EP identity 判断相关是否安全，而是使用后端实际发生的源操作数读取完成事件。每个 eligible HDV vector instruction 被 lane 接受时，lane sequencer 记录其静态生成的 operand-request queues；当这些请求都完成读取后，该 lane 为对应 `vid` 产生一次 completion pulse。中央 sequencer 汇总所有 lane 的 pulse，只有所有 lane 都完成后才置 `src_released`。
+
+Source release 只影响 WAR：后续 writer 到达时，已经 source-released 的 reader 不再进入 WAR dependency；若 writer 已经在飞，global hazard table 中也只清除 `war_only_hazard_table` 标记的 pure-WAR edge。与同一 predecessor 重合的 RAW/WAW edge、尚未完成源读取的 reader，以及采用动态 requester traffic 的 `VRGATHER`/`VCOMPRESS` 都保持原生命周期。该机制基于“旧读者已捕获源值”这一运行时事实，不依赖 `ep_id`，也不要求同 EP 指令无向量相关。
+
+### 9.5 当前性能解释
+
+`seq_raw_cycles`、`seq_war_cycles`、`seq_waw_cycles` 和各类 sequencer stall 反映 Ara 动态相关处理。Source-lifetime 活动由 `src_capture_done`、`war_candidate`、`war_pruned`、`war_arrival_pruned`、`war_release_edge` 和 `war_relaxed_cmd` 观测；这些计数用于解释 pure-WAR 生命周期缩短，不能简单相加为互斥的总 stall breakdown，也不等价于周期收益。
 
 EP 仍是前端分组和 scalar/vector hand-off 单位，不再携带“同 EP 向量相关可豁免”的软件承诺。
 
@@ -1639,20 +1645,25 @@ checker 用于验证 p-bit 分组、跨后端依赖和 memory-order contract，�
 
 阅读 kernel 时建议依次看：
 
-1. `apps/vsaxpy_hdv/main.c`
-2. `apps/vvaddint32_hdv/main.c`
-3. `apps/vsswap_hdv/main.c`
-4. `apps/vsdot_hdv/main.c`
-5. `apps/vsdwt_hdv/main.c`
-6. `apps/vstencil3_hdv/main.c`
-7. `apps/vfir5_hdv/main.c`
-8. `apps/vsger_hdv/main.c`
-9. `apps/vsgemv_hdv/main.c`
-10. `apps/vsgemm_hdv/main.c`
-11. `apps/vssyrk_hdv/main.c`
-12. `apps/vstrsm_hdv/main.c`
+1. `apps/vsaxpy_hdv_1/main.c`
+2. `apps/vsswap_hdv_1/main.c`
+3. `apps/vsdot_hdv_1/main.c`
+4. `apps/vsdwt_hdv_1/main.c`
+5. `apps/vstencil3_hdv_1/main.c`
+6. `apps/vfir5_hdv_1/main.c`
+7. `apps/vsger_hdv_1/main.c`
+8. `apps/vsgemv_hdv_1/main.c`
+9. `apps/vssymv_hdv_1/main.c`
+10. `apps/vsgemm_hdv_1/main.c`
+11. `apps/vssyrk_hdv_1/main.c`
+12. `apps/vstrsm_hdv_1/main.c`
+13. `apps/jacobi2d_hdv_1/main.c`
+14. `apps/fconv2d_hdv_1/main.c`
+15. `apps/vsspmv_hdv_1/main.c`
+16. `apps/lavamd_hdv_1/main.c`
+17. `apps/softmax_hdv_1/main.c`
 
-这组顺序从简单流式、read-old pointer update，逐步过渡到 reduction、多 stream、矩阵 blocking 和强后端依赖。
+这组顺序从简单流式、read-old pointer update，逐步过渡到 reduction、多 stream、矩阵 blocking、强后端依赖和应用级固定规模 kernel。
 
 ---
 

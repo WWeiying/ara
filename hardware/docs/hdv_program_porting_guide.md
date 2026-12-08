@@ -1,6 +1,6 @@
 # HDV 程序改写指南
 
-本文说明如何把普通 Ara/RVV kernel 改写成 `vsaxpy_hdv` 这种 HDV task 程序。目标是让程序员能手动插入 HDV hint header、控制 EP 并行关系、固定 task entry 地址，并让 testbench/mock host 能按预期启动和结束任务。
+本文说明如何把普通 Ara/RVV kernel 改写成当前 `vsaxpy_hdv_1` 这类 HDV task 程序。目标是让程序员能手动插入 HDV hint header、控制 EP 分组、固定 task entry 地址，并让 testbench/mock host 能按预期启动和结束任务。
 
 当前规则以现有 RTL 为准：
 
@@ -17,7 +17,7 @@
 建议新建 app 文件夹时尽量沿用普通 app 结构：
 
 ```text
-apps/<name>_hdv/
+apps/<name>_hdv_1/
   main.c
   data.S
 ```
@@ -72,8 +72,8 @@ __hdv_task_entry = DEFINED(HDV_TASK_ENTRY) ? HDV_TASK_ENTRY : .;
 
 ```make
 HDV_TASK_ENTRY ?= 0x80001000
-bin/<name>_hdv: RISCV_LDFLAGS += -Wl,--defsym=HDV_TASK_ENTRY=$(HDV_TASK_ENTRY)
-bin/<name>_hdv: DEFINES += -D<NAME>_HDV_TASK_ENTRY=$(HDV_TASK_ENTRY)UL
+bin/<name>_hdv_1: RISCV_LDFLAGS += -Wl,--defsym=HDV_TASK_ENTRY=$(HDV_TASK_ENTRY)
+bin/<name>_hdv_1: DEFINES += -D<NAME>_HDV_TASK_ENTRY=$(HDV_TASK_ENTRY)UL
 ```
 
 地址选择要求：
@@ -86,7 +86,7 @@ bin/<name>_hdv: DEFINES += -D<NAME>_HDV_TASK_ENTRY=$(HDV_TASK_ENTRY)UL
 构建时可以手动覆盖：
 
 ```sh
-make -C apps bin/<name>_hdv HDV_TASK_ENTRY=0x80002000
+make -C apps bin/<name>_hdv_1 HDV_TASK_ENTRY=0x80002000
 ```
 
 同时要同步 TB：
@@ -217,7 +217,7 @@ inst2
 
 如果一个 logical packet 需要覆盖两个连续 128-bit fetch beat，可以设置 `packet256=1`。这会减少 header 密度，但不表示 6 条业务指令必须形成一个 EP；VLIWPU 仍会按照 p-bit、控制边界、依赖边界和硬件 issue width 切分 EP。
 
-`cross=1` 允许当前 logical packet 尾部 EP 在安全条件满足时跨到下一个 logical packet 开头继续打包。它适合减少 packet 边界造成的人工切断，但不应跨过真实依赖、未解析控制流或必须保序的 memory 边界。
+`cross=1` 允许当前 logical packet 尾部 EP 在安全条件满足时跨到下一个 logical packet 开头继续打包。它适合减少 packet 边界造成的人工切断，但不应跨过未解析控制流、未被硬件覆盖的 scalar/vector 版本依赖或必须保序的 memory 边界。普通 vector RAW/WAR/WAW 仍由 Ara 处理，不因跨 packet 进入同一 EP 而失去保护。
 
 当前手写规则建议：
 
@@ -274,7 +274,7 @@ inst2
 
 效果：`inst0 || inst1 || inst2` 是一个 EP。
 
-`vsaxpy_hdv` 里常用 `HDV_HINT` 默认值 `0x1f`，对 3 条 32-bit 指令来说等价于尽量把三条业务指令打在一起。
+`vsaxpy_hdv_1` 中存在 `HDV_HINT 0x1f` 的写法；对 3 条 32-bit 指令，真正影响完整指令边界的是 bit 1 和 bit 3，因此其有效连接行为等价于 `0x0a`。bit 0/2/4 落在 32-bit 指令内部，VLIWPU 不把它们解释成业务指令间边界。
 
 重要限制：
 
@@ -287,7 +287,7 @@ inst2
 
 如果一个 packet 尾部只有少量非控制流指令，而下一个 packet 开头有可并行指令，可以用 `cross=1` 允许跨 packet 组成一个 EP。
 
-示例来自 `vsaxpy_hdv`：
+示例来自 `vsaxpy_hdv_1`：
 
 ```asm
 HDV_HINT 0x02, 0, 1, 1, 0
@@ -426,8 +426,9 @@ __attribute__((naked, aligned(16), section(".hdv_task"),
 
 原则：
 
-- 同一 EP 内允许并行的指令用 p-bit 连起来。
-- 有 RAW/WAW 或必须先后执行的地方切 EP。
+- p-bit 表示允许相邻指令进入同一个前端分组，不声明它们同时执行或无数据相关。
+- 普通 vector-vector RAW/WAR/WAW 可留给 Ara 动态保序；若主动切开能改善资源压力，也可以切 EP。
+- 未被硬件覆盖的 scalar/vector 新值依赖、scalar-visible vector result 依赖和必须保序的 memory 关系必须切 EP。
 - branch/jal/jalr/ret 单独成 EP（VLIWPU 自动切为 BRANCH 硬边界）。
 - **FENCE 单独成 EP（VLIWPU 自动切为 SYSTEM 硬边界），在 scalar backend 中作为 NOP 执行。**
 - **ebreak 可作为显式 task-end marker（与 ret 解耦），置于 task 末尾的独立 EP 中。**
@@ -445,7 +446,7 @@ TB 中 `AutoExpectedEpAcknowledges`（原名 `AutoExpectedEpAccepts`）用来判
 
 这样可以避免 AVL、N 或 packet 布局变化后 expected EP 偏小导致任务被提前截断。手算 expected 仍然有价值，主要用于小 kernel bring-up、检查 p-bit 是否按预期切分 EP，以及定位 task 是否越过 `ret` 继续执行。
 
-以当前 `vsaxpy_hdv` 为例：
+以当前 `vsaxpy_hdv_1` 为例：
 
 ```text
 每轮 loop:
@@ -466,8 +467,8 @@ expected = 32 * 4 + 1 = 129
 构建后检查 dump：
 
 ```sh
-make -C apps bin/<name>_hdv
-less apps/<name>_hdv/<name>_hdv.dump
+make -C apps bin/<name>_hdv_1
+less apps/<name>_hdv_1/<name>_hdv_1.dump
 ```
 
 必须确认：
@@ -479,7 +480,7 @@ less apps/<name>_hdv/<name>_hdv.dump
 - branch target 对齐且指向期望的 loop 起点。
 - `ret` 位于任务结尾，后续只有 padding，不再有有效业务指令。
 
-`vsaxpy_hdv` 的关键 dump 形态类似：
+`vsaxpy_hdv_1` 的关键 dump 形态类似：
 
 ```text
 80001000: 0c002037      lui zero, 0xc002
@@ -522,16 +523,16 @@ less apps/<name>_hdv/<name>_hdv.dump
 - 在 HDV asm 块内强制 `.option norvc`。
 - 重新检查 dump。
 
-### p-bit 把有依赖的指令放进同一 EP
+### p-bit 跨过未覆盖的跨后端依赖
 
 现象：
 
 - 标量寄存器值不符合预期。
-- vector 指令抓到旧/新 operand 与预期不一致。
+- vector 指令 snapshot 到错误版本的 scalar operand。
 
 处理：
 
-- 在依赖边界把 p-bit 置 0。
+- 在未覆盖的 scalar/vector 或 memory-order 依赖边界把 p-bit 置 0。
 - 或重排指令，把 producer 放到前一个 EP，consumer 放到后一个 EP。
 
 ### branch target 不合法
@@ -600,14 +601,21 @@ void kernel_hdv(long n, float a, const float *in, float *out) {
 
 改写一个新 HDV app 时，建议按下面顺序提交/检查：
 
-1. 新建 `<name>_hdv`，先保证普通编译通过。
+1. 新建 `<name>_hdv_1`，先保证普通编译通过。
 2. 加 `.hdv_task`、`HDV_TASK_ENTRY` 和 header，检查 dump 地址。
 3. 先用保守 p-bit，每条关键指令拆成较小 EP，确认功能。
 4. 再逐步增大 p-bit 并合并 EP。
 5. 最后尝试 `cross=1` 跨 packet 合并尾部 EP。
 6. 给 unit-stride load packet 设置合适的 `prefetch_mode`，给不稳定或不规则 packet 设置 `prefetch_disable=1`。
 7. 每次改 packet 布局后同步注释；若仍使用精确 expected，也同步 expected EP 数。
-8. 用统一脚本跑单点并从 log 汇总：
+8. 先直接仿真 suffixed app，确认当前改写版本：
+
+```sh
+cd hardware
+make sim app=<name>_hdv_1
+```
+
+当前 `kernel_sweep.sh point` 的 case 表仍使用无 `_1` 后缀的逻辑 kernel 名，并运行对应无后缀 app。只有在 sweep 映射明确指向 suffixed app 后，下面的命令才代表 `_hdv_1` 数据；否则它用于原 HDV suite：
 
 ```sh
 cd hardware

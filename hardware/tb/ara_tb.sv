@@ -818,7 +818,11 @@ module ara_tb;
   end
 
   for (genvar i = 0; i < NrLanes; i++) begin
+`ifdef HDV_GATE_SAIF
+    assign lane_compute[i] = 1'b0;
+`else
     assign lane_compute[i] = (|(ara_tb.dut.i_ara_soc.i_system.i_ara.gen_lanes[i].i_lane.i_vfus.mfpu_operand_valid_i[2:0] & ara_tb.dut.i_ara_soc.i_system.i_ara.gen_lanes[i].i_lane.i_vfus.mfpu_operand_ready_o[2:0])) || (|(ara_tb.dut.i_ara_soc.i_system.i_ara.gen_lanes[i].i_lane.i_vfus.alu_operand_valid_i[1:0] & ara_tb.dut.i_ara_soc.i_system.i_ara.gen_lanes[i].i_lane.i_vfus.alu_operand_ready_o[1:0]));
+`endif
 
     always_ff @(posedge clk, negedge rst_n) begin
       lane_compute_history[i][wall_cycle] <= lane_compute[i];
@@ -1054,6 +1058,61 @@ module ara_tb;
     .mock_hdv_backend_error_o  (hdv_backend_error)
   );
 
+`ifdef HDV_GATE_SAIF
+  logic [3:0] hdv_gate_mock_state_prev_q;
+  logic       hdv_gate_task_active_q;
+  logic [63:0] hdv_gate_task_cycles_q;
+  logic [63:0] hdv_gate_min_task_cycles;
+
+  hdv_gate_context_init i_hdv_gate_context_init (
+    .clk_i (clk),
+    .rst_ni(rst_n)
+  );
+
+  initial begin
+    longint unsigned min_cycles;
+    hdv_gate_min_task_cycles = '0;
+    if ($value$plusargs("HDV_MIN_TASK_CYCLES=%d", min_cycles)) begin
+      hdv_gate_min_task_cycles = min_cycles;
+    end
+  end
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      hdv_gate_mock_state_prev_q <= '0;
+      hdv_gate_task_active_q <= 1'b0;
+      hdv_gate_task_cycles_q <= '0;
+    end else begin
+      hdv_gate_mock_state_prev_q <= i_hdv_mock_host_core.state_q;
+      if (!hdv_gate_task_active_q && hdv_task_busy) begin
+        hdv_gate_task_active_q <= 1'b1;
+        hdv_gate_task_cycles_q <= 64'd1;
+      end else if (hdv_gate_task_active_q) begin
+        hdv_gate_task_cycles_q <= hdv_gate_task_cycles_q + 64'd1;
+      end
+      if (i_hdv_mock_host_core.state_q == 4'd9 &&
+          hdv_gate_mock_state_prev_q != 4'd9) begin
+        if (hdv_gate_task_cycles_q < hdv_gate_min_task_cycles) begin
+          $fatal(1, "[HDV-GATE] task ended too early: cycles=%0d minimum=%0d",
+                 hdv_gate_task_cycles_q, hdv_gate_min_task_cycles);
+        end else begin
+          $display("[HDV] mock host FINISH - HDV gate-level pipeline test PASSED total_task_cycles=%0d acknowledged_eps=%0d",
+                   hdv_gate_task_cycles_q,
+                   i_hdv_mock_host_core.acknowledged_eps_q);
+          fork begin : gate_saif_drain_finish
+            repeat (400) @(posedge clk);
+            $finish;
+          end join_none
+        end
+      end
+      if (i_hdv_mock_host_core.state_q == 4'd10 &&
+          hdv_gate_mock_state_prev_q != 4'd10) begin
+        $display("[HDV] mock host FAIL - HDV gate-level pipeline test FAILED");
+        $finish;
+      end
+    end
+  end
+`else
   // HDV pipeline observation: print every execute-packet backend-accept event
   // and final state (once on entry) so the HDV IPU→VLIWPU→HEU flow is visible.
   logic [3:0] hdv_mock_state_prev_q;
@@ -1514,6 +1573,7 @@ module ara_tb;
       end
     end
   end
+`endif
   `endif
 
   `ifdef TARGET_SRAM_MC 
@@ -1722,6 +1782,16 @@ module ara_tb;
 
         $display("Initializing bank %0d with file %s", i, temp_file);
         case (i)
+`ifdef HDV_GATE_SAIF
+          0:  dut.i_ara_soc.gen_dram_0__i_dram.preloadData(temp_file);
+          1:  dut.i_ara_soc.gen_dram_1__i_dram.preloadData(temp_file);
+          2:  dut.i_ara_soc.gen_dram_2__i_dram.preloadData(temp_file);
+          3:  dut.i_ara_soc.gen_dram_3__i_dram.preloadData(temp_file);
+          4:  dut.i_ara_soc.gen_dram_4__i_dram.preloadData(temp_file);
+          5:  dut.i_ara_soc.gen_dram_5__i_dram.preloadData(temp_file);
+          6:  dut.i_ara_soc.gen_dram_6__i_dram.preloadData(temp_file);
+          7:  dut.i_ara_soc.gen_dram_7__i_dram.preloadData(temp_file);
+`else
           0:  dut.i_ara_soc.gen_dram[0 ].i_dram.preloadData(temp_file);
           1:  dut.i_ara_soc.gen_dram[1 ].i_dram.preloadData(temp_file);
           2:  dut.i_ara_soc.gen_dram[2 ].i_dram.preloadData(temp_file);
@@ -1738,6 +1808,7 @@ module ara_tb;
           //13: dut.i_ara_soc.gen_dram[13].i_dram.preloadData(temp_file);
           //14: dut.i_ara_soc.gen_dram[14].i_dram.preloadData(temp_file);
           //15: dut.i_ara_soc.gen_dram[15].i_dram.preloadData(temp_file);
+`endif
           default: $display("Invalid bank index: %0d", bank_index);
         endcase
         //$system($sformatf("rm -f %s", temp_file));

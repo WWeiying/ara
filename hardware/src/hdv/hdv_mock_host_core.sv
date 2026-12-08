@@ -9,6 +9,12 @@
 // fixed latency model, count execute-packet backend accepts, and report task
 // completion or failure back to hdv_top.
 
+`ifdef FOR_VERIFY
+  `define HDV_MOCK_RUNTIME_OVERRIDES
+`elsif HDV_GATE_SAIF
+  `define HDV_MOCK_RUNTIME_OVERRIDES
+`endif
+
 module hdv_mock_host_core import hdv_pkg::*; #(
   parameter int unsigned XLEN                         = 64,
   parameter int unsigned NumSlots                     = 8,
@@ -92,7 +98,7 @@ module hdv_mock_host_core import hdv_pkg::*; #(
   addr_t task_desc_d, task_desc_q;
   logic [31:0] expected_ep_acknowledges_d, expected_ep_acknowledges_q;
   logic [31:0] acknowledged_eps_d, acknowledged_eps_q;
-`ifdef FOR_VERIFY
+`ifdef HDV_MOCK_RUNTIME_OVERRIDES
   // Runtime expected-EP override: +HDV_EXPECTED_EP=<N> sets the EP cap at which
   // the host auto-completes the task.  An AVL sweep passes a huge value so the
   // host waits for the kernel's natural `ret` instead of capping at the
@@ -174,7 +180,7 @@ module hdv_mock_host_core import hdv_pkg::*; #(
                           & auto_start_armed_q
                           & (auto_start_count_q >= AutoStartCntWidth'(AutoStartDelay));
   assign task_active = (state_q != IDLE) & (state_q != FINISH) & (state_q != FAIL);
-`ifdef FOR_VERIFY
+`ifdef HDV_MOCK_RUNTIME_OVERRIDES
   assign task_wd_limit = hdv_wd_ovr_en ? hdv_wd_ovr : 32'(TaskWatchdogCycles);
   assign packet_wd_limit = hdv_packet_wd_ovr_en ? hdv_packet_wd_ovr :
                            32'(PacketWatchdogCycles);
@@ -344,7 +350,7 @@ module hdv_mock_host_core import hdv_pkg::*; #(
         if (auto_start_pulse) begin
           task_entry_d        = addr_t'(AutoTaskEntry);
           task_desc_d         = addr_t'(AutoTaskDesc);
-`ifdef FOR_VERIFY
+`ifdef HDV_MOCK_RUNTIME_OVERRIDES
           expected_ep_acknowledges_d  = hdv_ep_ovr_en ? hdv_ep_ovr : AutoExpectedEpAcknowledges;
 `else
           expected_ep_acknowledges_d  = AutoExpectedEpAcknowledges;
@@ -501,3 +507,7 @@ module hdv_mock_host_core import hdv_pkg::*; #(
     $error("[hdv_mock_host_core] VectorLatency must be at least 1.");
 
 endmodule : hdv_mock_host_core
+
+`ifdef HDV_MOCK_RUNTIME_OVERRIDES
+  `undef HDV_MOCK_RUNTIME_OVERRIDES
+`endif

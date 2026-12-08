@@ -39,7 +39,7 @@ host/task driver
 - `heu_top_ep_acknowledged`：HEU 看到 scalar slice done 且 vector slice acknowledged 后，对整个 EP 产生的前端推进事件。它不表示 Ara 中的普通向量指令已经完成。
 - `hdv_meta`：随每条 Ara vector request 进入后端的 HDV 语义，包括 `hdv_valid`、`ep_id`、`prefetch_hint_valid`、`prefetch_disable`、`prefetch_mode`。
 
-HDV 的基本原则是：前端提供 packet/loop/prefetch 语义，后端保留跨 EP 的动态正确性管理。软件 hint 和 EP metadata 会减少不必要的保守等待，但同一个 EP 内被软件声明为可并行的指令必须满足更强的软件约束：不能把真实 RAW/WAR/WAW、标量操作数版本依赖或必须保序的 memory 关系放进同一个 EP 后再依赖后端自动串行化。
+HDV 的基本原则是：前端提供 packet/loop/prefetch 语义，后端保留动态正确性管理。P-bit 只允许相邻指令进入同一前端分组，不证明它们无数据相关；同 EP 和跨 EP 的向量 RAW/WAR/WAW 都由 Ara 常规 read/write-list 机制处理。软件必须显式切开的，是当前硬件没有覆盖的 scalar/vector 标量版本依赖和必须保序的混合 memory 关系。后端性能优化也不依赖 p-bit 豁免 hazard：request-bound prefetch 消费随请求传播的访存意图，source-lifetime-aware scheduling 则依据 lane 已实际捕获源操作数的运行时事件释放 pure-WAR 边。
 
 ### 1.1 一条 EP 在硬件中的生命周期
 
@@ -66,22 +66,22 @@ HDV 的基本原则是：前端提供 packet/loop/prefetch 语义，后端保留
 
 ### 1.3 EP 内依赖责任边界
 
-EP 是 HDV 利用局部并行性的单位，不是一个小型乱序窗口。硬件会保护以下边界：
+EP 是 HDV 的前端分组和双后端交接单位，不是一个小型乱序窗口，也不是“无依赖指令集合”。硬件会保护以下边界：
 
 - 不跨 unresolved branch/control 继续接收或提前发射后续 EP。
 - 不让 buffered vector 读取 current scalar slice 尚未写回的 GPR/FRF。
 - 不让后续标量 load/store 越过仍在飞的 vector store。
 - 不让后续标量指令在 `vset rd!=x0` 写回前读取旧 granted VL。
-- 不让跨 EP 的 Ara vector RAW/WAR/WAW hazard 被 same-EP 规则裁掉。
+- 对同 EP 和跨 EP 的 vector request 统一执行 Ara RAW/WAR/WAW 检查；`ep_id` 不参与 hazard 豁免。
+- 当 eligible reader 的所有 lane 都完成源操作数捕获后，只允许 sequencer 提前解除该 reader 对后续 writer 的 pure-WAR 约束；RAW、WAW 和混合相关继续等待原完成条件。
 
-但同一个 EP 内的软件承诺会被硬件相信：
+软件仍需负责硬件没有覆盖的跨后端语义：
 
-- 同 EP 内两条 vector 指令若存在真实 RAW/WAR/WAW，必须用 p-bit 或 packet 边界拆成不同 EP。当前 sequencer 看到相同有效 `ep_id` 后，会把该 running instruction 从 RAW/WAR/WAW hazard 候选中裁掉。
-- 同 EP 内 scalar 指令写某个 GPR/FRF，而 vector 指令把该寄存器作为 base/stride/scalar operand 读取时，VDU snapshot 到的是它消费该 vector slot 时寄存器文件中的值，不保证自动等待同 EP scalar 写回。若想读取新值，必须拆 EP；若放在同 EP，软件应明确这是读取旧值。
-- 同 EP 内 `vset rd!=x0` 写标量寄存器，而 scalar 指令读取该 `rd` 时，也必须拆 EP。RTL 的 `vset` interlock保护的是后续 EP/后续标量执行读取旧值，不把同 EP scalar slice 改造成等待 vector response 的细粒度流水。
-- 同 EP 内 scalar memory 与 vector memory 没有通用的逐指令保序语义。需要确定顺序时应拆 EP，或让 HEU 的 branch/memory-order 边界自然阻止重叠。
+- 同 EP 内 scalar 指令写某个 GPR/FRF，而 vector 指令把该寄存器作为 base/stride/scalar operand 读取时，VDU snapshot 到的是它消费该 vector slot 时寄存器文件中的值，不保证自动等待同 EP scalar 写回。若要读取新值必须拆 EP；同 EP 只能明确采用旧值或无关值。
+- 同 EP 内 `vset rd!=x0` 写标量寄存器，而 scalar 指令读取该 `rd` 时，也必须拆 EP。RTL 的 `vset` interlock 保护后续 EP/后续标量执行，不把同 EP scalar slice 改造成细粒度等待流水。
+- 同 EP 内 scalar memory 与 vector memory 没有通用逐指令保序语义。需要确定顺序时应拆 EP，或利用 HEU 的 branch/memory-order 边界阻止重叠。
 
-因此，p-bit/cross/packet256 的语义应理解为“软件证明这些 slot 可以作为一个并行 packet 交给硬件”，而不是“硬件会在同 EP 内重新发现并修复所有真实依赖”。
+因此，p-bit/cross/packet256 的准确语义是“允许这些 slot 进入同一个前端 packet context”。它们不要求 vector-vector 无相关，也不授权后端跳过动态 hazard 检查。
 
 ### 1.4 memory 操作正确性保证
 
@@ -96,7 +96,7 @@ HDV 里有三类 memory master：IPU instruction fetch、`hdv_scalar_backend` �
 **vector memory 自身顺序**：
 
 - 向量 load/store 进入 Ara 后，仍由 Ara dispatcher、sequencer、VLSU 和 lane pipeline 处理。HDV metadata 不改变普通 RVV memory 指令的解码、异常、lane 写回和 VLSU 队列规则。
-- same-EP hazard bypass 只裁剪 sequencer 的寄存器 hazard 候选，不让请求绕过 VLSU 的 load/store 接收条件、store data path、addrgen ack 或 lane/operand queue ready。
+- Source-lifetime-aware WAR release 只在所有 lane 已捕获源值后缩短 pure-WAR 生命周期，不让请求绕过 VLSU 的 load/store 接收条件、store data path、addrgen ack 或 lane/operand queue ready。
 - VLSU 内部仍以 descriptor/queue 维护 load/store 请求和返回数据归属；HDV prefetch 只在 load path 上作为 demand 的可替代数据来源，不创建新的 architecturally visible memory operation。
 
 **scalar 和 vector memory 的相对顺序**：
@@ -142,12 +142,12 @@ HDV 不把这段代码变成一个后端乱序窗口。它做的是把代码拆�
 4. Scalar backend 执行本 EP 的标量指令，更新 XRF/FRF，处理 branch，并在标量 slice 全部完成后返回 `scalar_ep_done`。
 5. VDU 处理 vector slice。对 load/store，它会向 scalar backend 读取 base pointer 并 snapshot；对 OPFVF，它 snapshot `fa0`；对 `vsetvli`，它记录这条指令可能产生 scalar-visible `vl` 写回。
 6. VDU 把已经 resolved 的 vector request 放入 command window 或直接送 Ara。此时普通 vector 指令还没有执行完，但它们需要的 scalar operand 已经固定。
-7. Ara dispatcher/sequencer/VLSU 按原 RVV 后端规则继续执行这些 request。HDV metadata 只作为 sideband 告诉 sequencer/VLSU 这些 request 属于哪个 EP、有没有 prefetch hint。
+7. Ara dispatcher/sequencer/VLSU 按原 RVV 后端规则继续执行这些 request。HDV metadata 把请求归属和 prefetch context 与具体 request 对齐；sequencer 的向量相关检查不因 `ep_id` 改变，并可依据 lane source-read completion 缩短 pure-WAR 生命周期。
 8. 当 VDU 已经消费完该 EP 的所有 vector slot，并且必要的 `vset rd!=x0` 写回也完成后，它返回 `vec_ep_acknowledged`。这个事件只表示“前端可以继续推进”，不是 vector retirement。
 9. HEU 等到 `scalar_ep_done` 和 `vec_ep_acknowledged` 都满足，才向 VLIWPU/IPU acknowledge 这个 EP。如果 buffer 里已有下一 EP，会把 buffered EP 提升为 current。
 10. 如果 current scalar slice 因 load、branch 或复杂指令卡住，而 buffered EP 的 vector slice 与 current 没有标量寄存器/memory-order 冲突，HEU 可以提前把 buffered vector 发给 VDU，让 Ara 不空转。
 
-这个流程的重点是：HDV 的并行来自“前端交付和后端执行解耦”，不是来自随意重排程序语义。标量寄存器版本由 scalar done 与 operand snapshot 保证；vector register 依赖由 EP 语义和 Ara sequencer 边界共同约束；memory 顺序由 HEU memory-order、VDU store inflight、VLSU demand/prefetch 规则共同保证。
+这个流程的重点是：HDV 的并行来自“前端交付和后端执行解耦”，不是来自随意重排程序语义。标量寄存器版本由 scalar done 与 operand snapshot 保证；vector register 依赖由 Ara sequencer 的常规动态规则保证；memory 顺序由 HEU memory-order、VDU store inflight、VLSU demand/prefetch 规则共同保证。
 
 ### 1.6 正确性速查表
 
@@ -157,15 +157,14 @@ HDV 不把这段代码变成一个后端乱序窗口。它做的是把代码拆�
 | scalar 写 GPR/FRF，后续 EP vector 读该寄存器 | HEU 只有在 current scalar done 后才整体 acknowledge；buffered vector early issue 会检查 current scalar write mask | 跨 EP 的 scalar-to-vector operand 版本由硬件保护 |
 | scalar 写 GPR/FRF，同 EP vector 读该寄存器 | 没有同 EP 自动等待；VDU 在消费 vector slot 时 snapshot 当前寄存器文件值 | 若要读新值必须切 EP；同 EP 只能在软件确认读旧值或无关时使用 |
 | `vset rd!=x0` 后 scalar 读 `rd` | VDU 输出 vset inflight，scalar backend 检查 `vec_vset_inflight_rd` | 后续 EP/后续 scalar 读 granted VL 有保护；同 EP 内仍应切开 |
-| vector -> vector 跨 EP RAW/WAR/WAW | 不同 `ep_id` 或无 HDV metadata 时，Ara 原 hazard 逻辑生效 | 跨 EP 依赖仍由 Ara 后端保护 |
-| vector -> vector 同 EP RAW/WAR/WAW | sequencer same-EP 裁剪 RAW/WAR/WAW 候选 | 同 EP 必须是软件证明可并行；真实需要串行就切 EP |
+| vector -> vector RAW/WAR/WAW（同 EP 或跨 EP） | Ara 对所有请求统一生成 read/write-list hazard；所有 lane 源读取完成后，仅 pure-WAR edge 可提前释放 | p-bit 不豁免向量相关；真实 RAW/WAW 和混合相关始终由 Ara 保护 |
 | current scalar memory -> buffered vector memory | HEU `current_has_scalar_mem_order` 阻止 buffered vector early issue | 需要 scalar memory 先发生时，把后续 vector memory 放到后一 EP |
 | vector store -> 后续 scalar load/store | VDU `vec_store_inflight_o` 覆盖 command window 和 response metadata 中的 store，scalar LSU 等待 | 后续 scalar memory 不会越过已经形成的 vector store |
 | vector load prefetch 命中 | addrgen 地址匹配 lookup head，demand AR 被同地址 prefetch 数据替代 | prefetch 只优化同一个 demand load，不改变程序可见语义 |
 | prefetch 失配/过远 | stream-break drain 后 flush lookup/buffer，或者退回普通 demand AR | prefetch 错了最多损性能，不应产生错误数据 |
 | branch/ret/control | VLIWPU 把 BRANCH/SYSTEM 作为硬边界；HEU 不跨 unresolved branch 接收/提前发射 | branch target 应是合法 EP 起点，不要跳入 EP 中间 |
 
-如果要判断一个 kernel hint 是否安全，可以按这张表逐项检查：同 EP 内没有真实 vector 串行依赖；同 EP 内没有必须读新值的 scalar-to-vector 关系；必须保序的 scalar/vector memory 被拆到不同 EP；`vset rd` 的消费者不在同 EP 内；prefetch mode 只影响性能，不参与功能正确性。
+如果要判断一个 kernel hint 是否安全，可以按这张表逐项检查：同 EP 内没有未被硬件覆盖的 scalar/vector 新值依赖；必须保序的 scalar/vector memory 被拆到不同 EP；`vset rd` 的消费者不在同 EP 内；普通 vector-vector 相关仍能进入 Ara 常规 hazard 路径；prefetch mode 只影响性能，不参与功能正确性。
 
 ## 2. HDV 端到端流水线
 
@@ -181,7 +180,7 @@ S0 Host task accept
   -> S4 Hybrid EP split
        -> S5 Scalar slice execution
        -> S6 Vector request resolution
-            -> S7 Ara semantic consumption
+            -> S7 Ara scheduling / source-lifetime release
             -> S8 Vector execution / VLSU prefetch
   -> S9 Drain and task completion
 ```
@@ -205,7 +204,7 @@ S0 Host task accept
 | S4 Hybrid EP split | HEU | execute packet、scalar/vector ready/ack | scalar slice、vector slice、`ep_id` | current/buffer 两级；early issue 受 branch、scalar write、memory-order 限制 |
 | S5 Scalar slice execution | scalar backend | scalar slice、vector wb、VDU operand req | XRF/FRF 更新、branch redirect、operand service | scalar slice done 才允许 EP 前端安全推进 |
 | S6 Vector request resolution | VDU | vector slice、scalar operand、Ara ready | Ara request、command window entry、response metadata | operand snapshot 后普通 vector 可 ack；`vset rd` 需等 scalar-visible 写回 |
-| S7 Ara semantic consumption | dispatcher/sequencer | Ara request + `hdv_meta` | lane/VLSU issue、hazard decision | same-EP bypass 只裁剪软件承诺可并行的保守 hazard |
+| S7 Ara scheduling | dispatcher/sequencer/lanes | Ara request + lane source-read completion | lane/VLSU issue、hazard decision | 常规 RAW/WAR/WAW 始终保留；仅在源值已捕获后释放 pure-WAR |
 | S8 Vector execution/prefetch | Ara lanes/VLSU/addrgen/vldu | issued vector op、prefetch hint | demand AR、prefetch AR、VRF writeback | prefetch 只能在地址精确匹配时替代同一 demand load |
 | S9 Drain and completion | top/VDU/scalar/TIU/TSU | scalar task exit、VDU busy、Ara response | task done/error | task done 必须等待 vector dispatch/response 相关状态 drain |
 
@@ -619,17 +618,18 @@ EP intake / pending skid
 
 画图时可以把 VDU 画成 **Vector request resolver + command window + EP wait table**。
 
-### 2.9 Stage S7：Ara semantic consumption
+### 2.9 Stage S7：Ara scheduling and source-lifetime release
 
-对应模块：`ara.sv`、`ara_dispatcher.sv`、`ara_sequencer.sv`。
+对应模块：`ara.sv`、`ara_dispatcher.sv`、`ara_sequencer.sv`、`lane.sv`、`lane_sequencer.sv`。
 
-Ara 后端仍是执行 RVV 指令的主体。HDV 不替换 Ara dispatcher/sequencer/lane/VLSU，而是在 request 中携带 metadata，让后端在安全位置消费 EP 语义。
+Ara 后端仍是执行 RVV 指令的主体。HDV 不替换 Ara dispatcher/sequencer/lane/VLSU。Request metadata 保持 prefetch context 和响应归属与指令对齐；向量相关仍由 Ara 动态处理，source-lifetime extension 只在运行时已证明旧读者不再需要 VRF 源值时缩短 pure-WAR 约束。
 
 输入：
 
 - VDU accelerator request。
-- `hdv_meta`。
+- `hdv_meta`，其中 `hdv_valid` 标识可参与 source-lifetime 跟踪的 HDV 请求。
 - Ara 内部 lane/VLSU ready。
+- 各 lane 对每个 `vid` 的 source-read-complete pulse。
 
 输出：
 
@@ -640,24 +640,24 @@ Ara 后端仍是执行 RVV 指令的主体。HDV 不替换 Ara dispatcher/sequen
 关键逻辑：
 
 1. `ara_dispatcher` 把 VDU request 解码成 Ara 内部 request，并把 `hdv_meta` 原样绑定到请求。
-2. `ara_sequencer` 按原 Ara 规则建立 read/write hazard 候选。
-3. 若新 request 与 running request 都有有效 HDV metadata 且 `ep_id` 相同，则 same-EP hazard candidate 可被裁剪。
-4. 若不是 same EP，或者任一方没有有效 metadata，原 Ara hazard 规则保持不变。
-5. lane/VLSU 的 ready、queue、operand requester、VRF bank 等压力仍按 Ara 原机制处理。
+2. `ara_sequencer` 对同 EP 和跨 EP 请求统一建立 RAW、WAR、WAW hazard；`ep_id` 不参与屏蔽。
+3. 每个 lane sequencer 跟踪该指令静态生成的 operand-request queues；全部完成读取后为对应 `vid` 发出一次 source-read-complete。
+4. 中央 sequencer 收齐所有 lane 的完成事件后置 `src_released`。后续 writer 不再等待该 reader 的 WAR；在飞 command 中也只清除未与 RAW/WAW 重合的 pure-WAR edge。
+5. `VRGATHER`/`VCOMPRESS` 使用动态 requester traffic，保持传统完整生命周期；lane/VLSU ready、queue、operand requester 和 VRF bank 压力仍按 Ara 原机制处理。
 
 阻塞和边界：
 
-- same-EP bypass 只裁剪保守 RAW/WAR/WAW 候选，不绕过 lane/VLSU 资源限制。
-- same-EP bypass 依赖软件保证同 EP 内无真实非法 vector 依赖。
-- 跨 EP 依赖仍由 Ara sequencer 正常保护。
+- Source release 必须等所有 lane 报告完成，不能用任一 lane 的局部完成提前释放全局 WAR。
+- 只释放 pure-WAR；与同一 predecessor 重合的 RAW/WAW 仍保留到常规完成。
+- 同 EP 和跨 EP 依赖都由 Ara sequencer 正常保护，且不会绕过 lane/VLSU 资源限制。
 
-画图时可以把 Ara semantic consumption 画成 **Ara dispatcher/sequencer with HDV metadata sideband**，不要画成一个全新的向量后端。
+画图时可将这一段画成 **Ara hazard tracking + lane source-lifetime feedback**，并把 request-bound metadata 单独连到 VLSU/响应归属路径；不要把 `ep_id` 画成 hazard bypass 输入。
 
 ### 2.10 Stage S8：Vector execution and VLSU prefetch
 
 对应模块：Ara lanes、`vlsu.sv`、`addrgen.sv`、`vldu.sv`。
 
-这一段是真正的 vector compute/memory 执行。HDV 对它的新增影响主要是 request-bound prefetch，以及 sequencer 看到 EP metadata 后减少保守 hazard。
+这一段是真正的 vector compute/memory 执行。HDV 对它的新增影响主要是 request-bound prefetch，以及 lane source-read completion 反馈使 sequencer 缩短 pure-WAR 生命周期。
 
 输入：
 
@@ -785,7 +785,7 @@ HDV 里不要把所有 flush 画成一根全局 reset 线。至少应区分四�
 2. 再讲 S2/S3：为什么本地取指和 EP formation 能提高 instruction supply。
 3. 再讲 S4：为什么 HEU 需要 current/buffer，以及为什么只能安全提前发 buffered vector。
 4. 再讲 S5/S6：scalar slice 和 vector slice 如何通过 operand snapshot 协同。
-5. 再讲 S7：Ara sequencer 如何消费 same-EP metadata。
+5. 再讲 S7：Ara 如何保留常规相关检查，并用 lane source-read completion 安全释放 pure-WAR。
 6. 再讲 S8：VLSU prefetch 如何把软件 memory intent 转成 request-bound prefetch。
 7. 最后讲 S9：为什么 task done 必须 drain，而 EP ack 不是 vector completion。
 
@@ -1253,7 +1253,7 @@ HEU 为 early issue 维护几类 mask：
 | `buffer_vector_read_mask_q` / `buffer_vector_fpr_read_mask_q` | buffered vector snapshot 时会读的 scalar operand |
 | `buffer_vector_can_issue` | 以上边界全部满足后，buffered vector 才允许提前送 VDU |
 
-这组逻辑说明 HEU 的职责不是算出所有 RVV 寄存器依赖，而是保护标量状态版本、控制流和 scalar/vector memory-order 边界。真正的 vector register hazard 仍在 Ara sequencer 层处理，或者被 same-EP 软件承诺裁剪。
+这组逻辑说明 HEU 的职责不是算出所有 RVV 寄存器依赖，而是保护标量状态版本、控制流和 scalar/vector memory-order 边界。所有 vector register hazard 仍在 Ara sequencer 层处理；其中只有经过 lane source-read completion 证明安全的 pure-WAR 生命周期可以缩短。
 
 ## 10. 真实标量后端：`hdv_scalar_backend.sv`
 
@@ -1552,7 +1552,7 @@ VDU 若等待每条 vector arithmetic/load 完成才 acknowledge EP，会把 HDV
 - 对 `vset rd!=x0`，因为会影响后续标量寄存器读，必须等 response 写回。
 - 对 store，VDU 不阻塞 EP acknowledge，但通过 `vec_store_inflight_o` 约束后续标量 memory。
 
-这不等于 VDU 证明同 EP 内所有 vector 指令之间都无真实依赖。VDU 只保证 scalar operand 版本已经固定、scalar-visible side effect 有互锁；vector register 之间是否允许被 same-EP hazard bypass 加速，取决于软件 p-bit 对同 EP 的承诺和 Ara sequencer 的 EP-aware 规则。若两条 vector 指令存在必须串行的真实寄存器依赖，就不应放在同一个 EP。
+这不等于 VDU 证明同 EP 内 vector 指令相互独立。VDU 只保证 scalar operand 版本已经固定、scalar-visible side effect 有互锁；同 EP 和跨 EP 的 vector register RAW/WAR/WAW 都由 Ara sequencer 常规处理。P-bit 只影响前端分组，既不删除 hazard，也不是 source-lifetime release 的依据。
 
 ## 12. Ara 后端 HDV 扩展
 
@@ -1573,27 +1573,28 @@ Ara dispatcher 接收 VDU 的 accelerator request，同时接收 `hdv_meta_i`。
 
 dispatcher 的主要职责仍是原 Ara 的 RVV 指令解码、VFU 选择、源/目的寄存器字段解析、`vl/vtype` 相关控制等。HDV 修改只是在 request 结构中加 sideband，不改变 dispatcher 对普通 RVV 语义的解释。也就是说，如果同一条 RVV 指令在非 HDV 模式进入 Ara，后端依赖逻辑仍能按原路径工作。
 
-### 12.3 `ara_sequencer.sv`
+### 12.3 `ara_sequencer.sv` 与 lane source-lifetime feedback
 
-Sequencer 对每个 running vector instruction slot 记录：
+Sequencer 保留 Ara 原有 vector register 正确性模型。新 request 到达时，它根据 read/write lists 形成 RAW、WAR 和 WAW dependency，并写入 global hazard table；同 EP 和跨 EP 请求走同一套规则，`ep_id` 不参与 hazard mask 生成或清除。
 
-- `vid_ep_id_q`
-- `vid_hdv_valid_q`
+Source-lifetime extension 只缩短 WAR 的保守生命周期，其状态按 `vid` 跟踪：
 
-新 vector request 到来时，sequencer 先根据原有 read/write list 形成候选 RAW/WAR/WAW hazard。若候选 running instruction 与新 request 都有有效 HDV metadata，并且 `ep_id` 相同，则该候选 vid 不进入对应 hazard mask。RTL 对 RAW、WAR、WAW 三类候选都使用这个 same-EP 裁剪，而不是只裁掉 WAW/WAR。
+- `src_lane_seen[vid][lane]`：中央 sequencer 是否已观察到该 lane 的 source-read-complete。
+- `src_released[vid]`：所有 lane 均已完成该 reader 的源操作数捕获。
+- `src_release_eligible[vid]`：该请求是否允许采用提前释放；当前要求有效 HDV request，并排除 `VRGATHER`/`VCOMPRESS` 的动态 requester traffic。
+- `war_only_hazard_table[consumer][reader]`：consumer 对 reader 的依赖中，仅由 WAR 构成且未与 RAW/WAW 重合的边。
 
-这个机制是 EP-aware dependency handling，不是全局关闭 scoreboard。资源满、lane desync、队列 ready、特殊指令规则、真实跨 EP hazard 仍然按 Ara 原逻辑处理。特别是某些 slide 类指令仍保留额外阻塞规则。
+每个 `lane_sequencer` 在接受 eligible request 时记录其静态生成的 operand-request queue mask。某个 queue 对该 `vid` 的读取完成后，对应 pending bit 清零；所有 pending bit 清零时，本 lane 产生一次 `lane_src_read_done` pulse。中央 sequencer 累积所有 lane 的 pulse，只有 `src_lane_seen` 全满后才置 `src_released`。Inactive 或被复用的 `vid` 会先清理历史状态，避免上一 owner 的迟到 pulse 泄漏到新指令。
 
-同 EP hazard bypass 的目标是消除“软件已经承诺同一 EP 内可并行”的保守阻塞。例如同一 EP 内几条 vector 指令可能在寄存器命名上形成 conservative RAW/WAR/WAW 候选，但软件/前端已经用 p-bit 表示这些 slot 属于同一并行 packet。sequencer 看到 same `ep_id` 后，会对这些候选 vid 清 hazard mask；如果不是同 EP，或者任一方没有 `hdv_valid`，原 Ara hazard 仍然生效。
+释放发生在两个位置：若新 writer 到达时旧 reader 已经 `src_released`，该 reader 不进入新 writer 的 WAR dependency；若 writer 已经在飞，则从其 global hazard entry 中清除 `war_only_hazard_table & src_released`。RTL 同时保留以下边界：
 
-这也给软件/前端一个明确责任：同 EP 内不能包含真实需要 sequencer RAW/WAR/WAW 串行化的 vector register 依赖。需要串行化时，应在 HINT p-bit 上切断，或者利用 branch/system/issue-width 等硬边界让 VLIWPU 形成不同 EP。
+- RAW 和 WAW 不提前释放。
+- 同一 predecessor 上与 RAW/WAW 重合的 WAR 不属于 pure-WAR，不提前释放。
+- 尚未收齐所有 lane completion 的 reader 继续阻塞 writer。
+- `VRGATHER`/`VCOMPRESS`、普通资源 ready、lane desynchronization、VLSU memory ordering 和 slide 特殊规则保持原行为。
+- `HDV_ABLATION_NO_SRC_LIFETIME` 关闭该优化时，常规 Ara hazard 行为完整保留。
 
-这个改动的边界很重要：
-
-- 它不让指令绕过 lane/operand queue 的 ready 条件。
-- 它不绕过 VLSU 的 memory ordering。
-- 它不把 slide/特殊指令的额外限制全部取消。
-- 它依赖 HEU/VDU 保证当前最多两个 outstanding EP，且 `ep_id` 不会在仍有同 ID running instruction 时被第三个 EP 复用。
+因此，该优化的安全依据是“旧 reader 的源值已经被所有 lane 捕获”，而不是“软件把两条指令放进同一 EP”。它允许 writer 在 reader 尚未执行完成时覆盖同一架构向量寄存器，但不会影响 reader 已保存的旧值，也不会放松任何真实 RAW/WAW。
 
 ## 13. VLSU prefetch 设计
 
@@ -1790,16 +1791,10 @@ Mock host 仍有价值：
 - **严格语义指标**：可以直接进入论文表格或图，例如 `task_cycles`、EP 数/宽度、vector command fire、demand/prefetch AR、prefetch hit、`war_relaxed_cmd_ratio`、vset visible wait。
 - **诊断/压力指标**：用于解释瓶颈，但不要写成严格 stall breakdown，例如 queue full cycles、ready block cycles、early issue blocked reason、stream-break、future-keep、queue-match cycles。这些信号通常反映某个局部门禁在某周期为真，不一定互斥，也不一定能相加等于总停顿。
 
-当前 sweep 汇总脚本会把各模块日志统一成 `paper_data.md` 中的字段。下面按 CSV 字段名列出含义；带 `ratio`、`per_cycle`、`avg`、`over` 或 `speedup` 的字段通常是脚本派生值，不是 RTL 中独立累加器。
+`kernel_sweep_sum.sh` 从仿真日志重建各实验目录的 `kernel_all.csv`。下面优先按 CSV canonical field name 解释；外部结果整理可使用对应的人类可读名称。带 `ratio`、`per_cycle`、`avg`、`over` 或 `speedup` 的字段通常是脚本或后处理派生值，不是 RTL 中独立累加器。
 
 ### 15.1 汇总与性能对照字段
 
-- `dataset`：数据集名称，例如 main real、main ideal 或 HDV representative metrics。
-- `source`：生成该表的数据文件路径。
-- `rows`：该数据源中的数据行数。
-- `columns`：该数据源中的列数。
-- `mtime`：源文件最后修改时间，用于追溯数据版本。
-- `data`：`paper_data.md` 中代表点章节的列表容器，下面每个 `row_xx` 对应源 CSV 的一行。
 - `kernel`：kernel 名称；在 HDV 表中是 HDV kernel 名，在对照表中是归一化后的显示名。
 - `config`：代表点配置，例如 `AVL=1024`、`LMUL=4,N=128`。
 - `main_real_cycles`：紧耦合 main real 模式的总周期，来自 main 分支 representative real CSV。
@@ -1810,9 +1805,6 @@ Mock host 仍有价值：
 - `speedup_vs_ideal`：`main_ideal_cycles / hdv_cycles` 的派生加速比。
 - `hdv_over_real`：`hdv_cycles / main_real_cycles` 的派生归一化周期，越小越好。
 - `hdv_over_ideal`：`hdv_cycles / main_ideal_cycles` 的派生归一化周期，越小越好。
-- `raw_hdv_columns`：HDV 原始 CSV header 中的字段总数，用于检查文档和数据覆盖完整性。
-- `covered_raw_columns`：已被 `paper_data.md` 分类表纳入展示的 HDV 原始字段数。
-- `missing_raw_columns`：尚未被分类表覆盖的 HDV 原始字段名；为 `NONE` 时表示无遗漏。
 
 ### 15.2 HDV 顶层与旧有汇总字段
 
@@ -2006,7 +1998,7 @@ Mock host 仍有价值：
 
 ### 15.8 Main real/ideal baseline 字段
 
-这些字段来自 `/home/wangwy/openproject/ara_main/hardware/kernel_sweep_out_representative/` 下的 main real/ideal CSV。它们用于和 HDV 代表点做性能与后端压力对照；其中 lane/bank 类字段是 Ara 后端诊断计数，和 HDV counter 不构成逐项一一对应。
+周期与常规 main real/ideal 字段来自 `/home/wangwy/openproject/ara_main/hardware/kernel_sweep_out/kernel_sweep_real.csv` 和 `kernel_sweep_ideal.csv`；Fig. 5.5 当前后端活动来自 `/home/wangwy/openproject/ara_main/hardware/kernel_sweep_out_fig55_main_real_20260729/kernel_sweep_real.csv`。它们用于和 HDV 代表点做性能与后端压力对照；其中 lane/bank 类字段是 Ara 后端诊断计数，和 HDV counter 不构成逐项一一对应。
 
 - `blas_lmul`：main BLAS kernel 编译/运行使用的 LMUL 配置。
 - `gemm_rows`：main GEMM kernel 的 row blocking/row group 配置。
@@ -2186,23 +2178,25 @@ Mock host 仍有价值：
 
 调 prefetch 时，`+HDV_PF_PROBE` 会打开多处 `$display`，包括 HEU/VDU/scalar/addrgen/vldu 的周期级事件。该探针用于定位真实原因，不能作为最终论文数据。
 
-### 15.9 累积式消融开关
+### 15.9 分层消融开关
 
-当前 RTL 支持用 `hdv_ablation` 编译期开关跑 5.3 的累积式消融。默认值是 `full`，不改变当前仿真行为；只有显式设置其它模式才会加 disable define，并使用独立仿真目录。
+当前 RTL 支持用 `hdv_ablation` 编译期开关跑 5.3 的消融。默认值是 `full`，不改变正常仿真行为；只有显式设置其它模式才会加入 disable define，并使用独立仿真目录。紧耦合 `TC` 来自独立的 main-real baseline，不是 HDV 编译模式。
 
 | 模式 | Make 变量 | 关闭机制 | 机制含义 |
 |---|---|---|---|
-| 完整设计 | `hdv_ablation=full` | 无 | 默认全套 HDV 机制 |
-| `H_base` | `hdv_ablation=base` | VLSU prefetch、buffered early issue、same-EP hazard bypass、VDU scalar-operand lookahead/bypass | 只保留 HDV 前端、EP 形成、HEU/VDU 最小执行通路 |
-| `H_pf_only` | `hdv_ablation=pf_only` | buffered early issue、same-EP hazard bypass、VDU scalar-operand lookahead/bypass | 在 `H_base` 上只打开 request-bound VLSU prefetch |
-| `H_haz` | `hdv_ablation=haz` | VLSU prefetch、buffered early issue、VDU scalar-operand lookahead/bypass | 在 `H_base` 上只打开 same-EP hazard handling |
-| `H_pf_haz` | `hdv_ablation=pf_haz` | buffered early issue、VDU scalar-operand lookahead/bypass | 同时打开 VLSU prefetch 和 same-EP hazard handling |
+| 完整设计 | `hdv_ablation=full` | 无 | prefetch、source-lifetime WAR release、early issue 和 scalar-operand lookahead 全部开启 |
+| `H_base` | `hdv_ablation=base` | prefetch、source-lifetime、early issue、scalar-operand lookahead/bypass | 只保留 HDV 前端、EP 形成和 HEU/VDU 最小正确执行通路 |
+| `H_pf` | `hdv_ablation=pf` | source-lifetime、early issue、scalar-operand lookahead/bypass | 在 `H_base` 上只开启 request-bound VLSU prefetch |
+| `H_haz` | `hdv_ablation=haz` | prefetch、early issue、scalar-operand lookahead/bypass | 在 `H_base` 上只开启 source-lifetime-aware WAR release |
+| `H_pf_haz` | `hdv_ablation=pf_haz` | early issue、scalar-operand lookahead/bypass | 同时开启 prefetch 和 source-lifetime-aware WAR release |
+
+`pf_only` 当前仍被脚本接受，并与 `pf` 产生相同 define，属于兼容别名；新实验和文档统一使用 `pf`。`vdu` 与 `ovlp` 是额外诊断模式，不属于主文五级 HDV 消融。
 
 `sweep` 脚本使用环境变量 `HDV_ABLATION` 映射到 Make 变量：
 
 ```bash
 HDV_ABLATION=base ./kernel_sweep.sh --skip-long all
-HDV_ABLATION=pf_only ./kernel_sweep.sh --skip-long all
+HDV_ABLATION=pf ./kernel_sweep.sh --skip-long all
 HDV_ABLATION=haz ./kernel_sweep.sh --skip-long all
 HDV_ABLATION=pf_haz ./kernel_sweep.sh --skip-long all
 ./kernel_sweep.sh --skip-long all   # full, unchanged default
@@ -2211,8 +2205,8 @@ HDV_ABLATION=pf_haz ./kernel_sweep.sh --skip-long all
 单点手动仿真直接传给 Make 时使用小写 Make 变量，避免 shell 中残留的大写环境变量误改默认 full 行为：
 
 ```bash
-make sim app=vsaxpy_hdv avl=4096 hdv_ablation=base
-make sim app=vsaxpy_hdv avl=4096 hdv_ablation=pf_haz
+make sim app=vsaxpy_hdv_1 avl=4096 hdv_ablation=base
+make sim app=vsaxpy_hdv_1 avl=4096 hdv_ablation=pf_haz
 ```
 
 如果要一键跑全部 HDV 消融，并且不覆盖当前默认 `kernel_sweep_out` 或 `sim`，使用：
@@ -2221,23 +2215,25 @@ make sim app=vsaxpy_hdv avl=4096 hdv_ablation=pf_haz
 ./kernel_ablation.sh --parallel --skip-long all
 ```
 
-该 wrapper 默认运行 `base/pf_only/haz/pf_haz`，把结果写到 `kernel_sweep_out_ablate_<mode>`，并显式使用 `sim_ablate_<mode>`。如果 `mc=1`，对应仿真目录为 `sim_mc_ablate_<mode>`。完整 `full` 设计不由 wrapper 默认重复运行，仍使用普通 `kernel_sweep.sh` 和默认 `kernel_sweep_out`。如果只想跑某几个模式，可设置：
+该 wrapper 默认运行 `base/pf/haz/pf_haz`，把结果写到 `kernel_sweep_out_ablate_<mode>`，并显式使用 `sim_ablate_<mode>`。如果 `mc=1`，对应仿真目录为 `sim_mc_ablate_<mode>`。完整 `full` 设计不由 wrapper 默认重复运行，仍使用普通 `kernel_sweep.sh` 和默认 `kernel_sweep_out`。如果只想跑某几个模式，可设置：
 
 ```bash
-HDV_ABLATION_MODES="base pf_only haz pf_haz" ./kernel_ablation.sh --parallel --skip-long all
+HDV_ABLATION_MODES="base pf haz pf_haz" ./kernel_ablation.sh --parallel --skip-long all
 ```
+
+当前 wrapper 继承 `kernel_sweep.sh` 的无后缀 app 映射。论文使用的 `*_hdv_1` 版本应通过 `make sim app=<name>_hdv_1 hdv_ablation=<mode>` 直接运行，或在扩展 sweep 映射后再使用 wrapper；不能把无后缀 sweep 的 CSV 直接标成 `_hdv_1` 结果。
 
 如果要自定义单次 sweep 的输出目录，可设置 `KERNEL_SWEEP_OUT=<dir>`。消融结果汇总仍使用同一个脚本：
 
 ```bash
 ./kernel_sweep_sum.sh kernel_sweep_out_ablate_base
-./kernel_sweep_sum.sh kernel_sweep_out_ablate_pf_only
+./kernel_sweep_sum.sh kernel_sweep_out_ablate_pf
 ./kernel_sweep_sum.sh kernel_sweep_out_ablate_haz
 ./kernel_sweep_sum.sh kernel_sweep_out_ablate_pf_haz
 ./kernel_sweep_sum.sh kernel_sweep_out
 ```
 
-这些开关的目的是关闭“后端对 EP metadata 的性能化消费”，不是移除 HDV 程序运行所需的最小 dispatch plumbing。尤其 `H_base` 仍保留 HEU/VDU、基本 operand snapshot、EP acknowledge 和 command window，否则 HDV kernel 无法通过 Ara 执行。当前实验拆法不强行把所有机制排成单一路径，而是先分别测两个主要后端消费路径：`H_pf_only` 观察 request-bound prefetch 的独立贡献，`H_haz` 观察 same-EP hazard handling 的独立贡献，`H_pf_haz` 观察二者叠加后的效果。`H_full` 相比 `H_pf_haz` 继续打开 buffered vector early issue 和 VDU scalar-operand lookahead/bypass；后者指 VDU 在当前 vector slot 发射时提前读取下一 slot 的标量操作数，以及 DISPATCH 阶段的同周期 operand bypass。
+这些开关关闭的是性能机制，不移除 HDV 程序运行所需的最小 dispatch plumbing。尤其 `H_base` 仍保留 HEU/VDU、基本 operand snapshot、EP acknowledge 和 command window，否则 HDV kernel 无法通过 Ara 执行。`H_pf` 观察 request-bound prefetch 的独立贡献，`H_haz` 观察 source-lifetime-aware WAR release 的独立贡献，`H_pf_haz` 观察二者叠加后的效果。`H_full` 相比 `H_pf_haz` 继续开启 buffered vector early issue 和 VDU scalar-operand lookahead/bypass；后者包括当前 vector slot 发射时对下一 slot 标量操作数的预读，以及 DISPATCH 阶段的同周期 operand bypass。
 
 ## 16. 学习与教学路线
 
@@ -2245,13 +2241,13 @@ HDV_ABLATION_MODES="base pf_only haz pf_haz" ./kernel_ablation.sh --parallel --s
 
 1. **先讲任务和 EP**：host 只提交 task，IPU/VLIWPU 把 instruction stream 变成 EP。重点讲清 `task done`、`scalar_ep_done`、`vec_ep_acknowledged`、`heu_top_ep_acknowledged` 不是同一个事件。
 2. **再讲前端如何安全推进**：HEU 拆 scalar/vector slice，current EP 和 buffered EP 最多两个 outstanding。early issue 只提前 buffered vector，并受 branch、scalar write mask、vset write mask、memory-order mask 约束。
-3. **再讲后端如何消费语义**：VDU snapshot scalar operand，command window 吸收 Ara backpressure，request 携带 `hdv_meta` 进入 Ara。Ara sequencer 用 `ep_id` 裁剪 same-EP hazard，但这要求软件保证同 EP 内没有真实非法依赖。
+3. **再讲后端如何消费语义**：VDU snapshot scalar operand，command window 吸收 Ara backpressure，request 携带对齐的 prefetch context 进入 Ara；lane 把真实 source-read completion 反馈给 sequencer，使 pure-WAR 可在 reader 完成前安全释放。
 4. **最后讲 VLSU prefetch**：prefetch 是 request-bound hint，不是单独的 ISA 操作。它只在 demand 地址精确匹配 lookup 时替代 demand load；失配时 flush 或退回 demand-driven。
 
 讲课时最容易混淆的点有五个：
 
 - **EP acknowledge 不是 vector 完成**：它只表示前端可推进，普通 vector 指令还可能在 Ara 内执行。
-- **same-EP bypass 不是硬件自动并行化所有指令**：同 EP 是软件承诺，真实 RAW/WAR/WAW 必须切 EP。
+- **p-bit 不是 hazard exemption**：同 EP 只是前端分组；同 EP 和跨 EP 的 vector RAW/WAR/WAW 都由 Ara 动态处理。
 - **operand snapshot 固定的是标量版本**：一条 vector request 发出后，后续 scalar 修改不会影响它；但同 EP 内 scalar 写、vector 读没有自动新值旁路。
 - **memory 正确性靠多个局部互锁**：HEU 挡 scalar memory 被后续 vector early issue 越过，VDU/标量后端挡 vector store 被后续 scalar memory 越过，VLSU 负责 demand/prefetch 数据归属。
 - **prefetch mode 只描述同一条 load 的未来地址距离**：不是 LMUL，不是 load 条数，也不是关闭开关；关闭由 `prefetch_disable` 独立表示。
@@ -2266,7 +2262,7 @@ HDV_ABLATION_MODES="base pf_only haz pf_haz" ./kernel_ablation.sh --parallel --s
 | HEU | 拆 scalar/vector，维护 current/buffer，决定前端何时能推进 |
 | Scalar backend | 执行 scalar slice，维护 XRF/FRF，解析 branch，服务 vector operand |
 | VDU | 把 vector slice 变成 resolved Ara request，snapshot operand，管理 EP ack |
-| Ara dispatcher/sequencer | 原 RVV 后端入口，消费 HDV metadata 做 same-EP hazard handling |
+| Ara dispatcher/sequencer/lanes | 原 RVV 后端入口，保留常规 hazard，并根据所有 lane 的 source-read completion 释放 pure-WAR |
 | VLSU addrgen/vldu | 发 demand/prefetch AR，匹配 lookup，保存/消费 prefetched data |
 
 画 SEAM-V 框图前，建议检查图中是否已经包含下面这些元素：
@@ -2280,8 +2276,8 @@ HDV_ABLATION_MODES="base pf_only haz pf_haz" ./kernel_ablation.sh --parallel --s
 | Scalar backend | 执行地址更新、循环控制、分支、标量 LSU，并服务 vector operand |
 | Vector request resolution | VDU snapshot scalar operand，把 vector slice 变成 resolved Ara request |
 | Command window | 吸收 Ara backpressure，把前端 request 生成与后端 ready 解耦 |
-| HDV metadata sideband | `ep_id` 和 prefetch hint 随每条 vector request 进入 Ara |
-| Ara semantic consumption | sequencer 用 same-EP metadata 裁剪保守 hazard，但 Ara 仍负责真实后端执行 |
+| HDV metadata sideband | `ep_id` 和 prefetch context 随每条 vector request 进入 Ara；前者用于响应归属，不用于 hazard bypass |
+| Backend semantic consumption | VLSU 消费 request-bound prefetch context；sequencer 消费 lane source-lifetime 事件，同时保留真实 RAW/WAR/WAW |
 | VLSU prefetch path | demand load 触发 request-bound prefetch，lookup hit 后替代同地址 demand |
 | Ack/drain path | EP ack 只推进前端；task done 必须等待 VDU/Ara 相关状态 drain |
 
@@ -2289,7 +2285,7 @@ HDV_ABLATION_MODES="base pf_only haz pf_haz" ./kernel_ablation.sh --parallel --s
 
 ## 17. 当前设计边界
 
-当前 HDV RTL 已经打通真实标量后端、VDU 到 Ara、sequencer EP-aware handling 和 VLSU request-bound prefetch，但仍有明确边界：
+当前 HDV RTL 已经打通真实标量后端、VDU 到 Ara、source-lifetime-aware WAR release 和 VLSU request-bound prefetch，但仍有明确边界：
 
 - `hdv_scalar_backend` 是 HDV 专用后端，不是完整 CVA6 core。
 - HEU/VDU 当前只支持两个 outstanding vector EP slice，即 current + buffered。
@@ -2297,8 +2293,8 @@ HDV_ABLATION_MODES="base pf_only haz pf_haz" ./kernel_ablation.sh --parallel --s
 - EP acknowledge 不是 vector instruction retirement。
 - VLSU prefetch 主要服务 unit-stride load，不覆盖 strided/gather/scatter 的有效预取。
 - Prefetch 是性能提示，不是正确性条件；失配时应能退化为 demand-driven。
-- Header/p-bit/cross 只允许硬件利用局部并行性，硬件仍可按控制边界、依赖边界和资源边界拆分 EP。
-- 同 EP 内真实 vector RAW/WAR/WAW、同 EP scalar 写后 vector 读新值、同 EP 必须保序 memory 关系都必须由软件拆 EP 表达。
+- Header/p-bit/cross 只允许前端形成更宽分组，硬件仍可按控制边界、依赖边界和资源边界拆分 EP。
+- 同 EP 内 vector RAW/WAR/WAW 由 Ara 常规机制处理；同 EP scalar 写后 vector 读新值、vector scalar-visible result 的同 EP 消费以及必须保序的混合 memory 关系仍需由软件拆 EP 表达。
 - `AXI_ID_PREFETCH` 常量虽然存在，当前 prefetch 数据路径采用 same-id demand/prefetch 加 tag 区分。
 
 ## 18. 阅读 RTL 的建议顺序
@@ -2312,7 +2308,7 @@ HDV_ABLATION_MODES="base pf_only haz pf_haz" ./kernel_ablation.sh --parallel --s
 5. `hardware/src/hdv/hdv_hybrid_execution_unit.sv`：理解 scalar/vector split、current/buffer、early issue。
 6. `hardware/src/scala_backend/hdv_scalar_backend.sv`：理解 scalar slice 真实执行和互锁。
 7. `hardware/src/hdv/hdv_vec_dispatch_unit.sv`：理解 operand snapshot、command window、acknowledge。
-8. `hardware/src/ara_dispatcher.sv`、`ara_sequencer.sv`：理解 metadata 进入后端和 same-EP hazard handling。
-9. `hardware/src/vlsu/addrgen.sv`、`vldu.sv`、`vlsu.sv`：理解 EP-driven prefetch。
+8. `hardware/src/ara_dispatcher.sv`、`ara_sequencer.sv`、`hardware/src/lane/lane_sequencer.sv`：理解常规 hazard、source-lifetime tracking 和 pure-WAR release。
+9. `hardware/src/vlsu/addrgen.sv`、`vldu.sv`、`vlsu.sv`：理解 request-bound prefetch。
 
 这份文档应作为当前硬件设计说明的唯一入口。若后续 RTL 修改了 HINT 编码、EP depth、VDU wait table、prefetch ID/tag 机制或 scalar backend issue 规则，应优先更新本文。
